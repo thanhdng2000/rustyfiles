@@ -1416,6 +1416,9 @@ impl FolderView {
                     .text_sm()
                     .relative()
                     .when(selected, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .when(self.shows_marking_cursor(vi, window), |d| {
+                        d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.accent))
+                    })
                     .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
                     .child(div().flex_shrink_0().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.icon_hit = true)).child(download_marked(link_marked(
                         faded(match &shell_icon {
@@ -3125,6 +3128,32 @@ impl FolderView {
         true
     }
 
+    fn uses_keyboard_marks(&self) -> bool {
+        self.dual && !self.picking
+    }
+
+    fn point_at(&mut self, vi: usize) {
+        if self.uses_keyboard_marks() {
+            self.cursor = Some(vi);
+            self.anchor = Some(vi);
+        } else {
+            self.select_only(vi);
+        }
+    }
+
+    fn toggle_cursor_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(&ei) = self.cursor.and_then(|vi| self.visible.get(vi)) {
+            if !self.selected.remove(&ei) {
+                self.selected.insert(ei);
+            }
+            cx.notify();
+        }
+    }
+
+    fn shows_marking_cursor(&self, vi: usize, window: &Window) -> bool {
+        self.uses_keyboard_marks() && self.cursor == Some(vi) && self.focus.is_focused(window)
+    }
+
     fn select_only(&mut self, vi: usize) {
         self.selected.clear();
         if let Some(&ei) = self.visible.get(vi) {
@@ -3148,7 +3177,7 @@ impl FolderView {
         let vi = match vi {
             Some(vi) => vi,
             None => {
-                self.select_only(0);
+                self.point_at(0);
                 0
             }
         };
@@ -3192,7 +3221,7 @@ impl FolderView {
             self.anchor = Some(anchor);
             self.select_range(anchor, next);
         } else {
-            self.select_only(next);
+            self.point_at(next);
         }
         if self.list_rows > 0 {
             self.reveal_list_column(next);
@@ -3805,6 +3834,7 @@ impl FolderView {
             // tiles: quiet fill + a thin accent outline (a pill would read as a crop)
             .when(selected, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
             .when(!selected, |d| d.border_1().border_color(transparent_black()))
+            .when(self.shows_marking_cursor(vi, window), |d| d.border_color(p.accent))
             .when(!selected && part.is_none(), |d| d.hover(|s| s.bg(p.hover)))
             .when(!selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| d.bg(p.hover))
             .on_mouse_down(
@@ -4423,7 +4453,7 @@ impl FolderView {
     }
 
     /// Explorer-style type-ahead: typing selects the next item whose name starts with the typed text.
-    fn on_typeahead(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_typeahead(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         // Ctrl+Alt together is AltGr on Windows (Turkish Q: AltGr+ı = i, AltGr+Q = @): that is text
         let altgr = m.control && m.alt;
@@ -4431,6 +4461,17 @@ impl FolderView {
             return;
         }
         let now = Instant::now();
+        // In split tabs, Space marks the current row while F3 opens Quick Look.
+        if ev.keystroke.key == "space" && !m.modified() && self.uses_keyboard_marks() && self.focus.is_focused(window) {
+            if !ev.is_held {
+                if self.cursor.is_none() {
+                    self.move_cursor(1, false, cx);
+                }
+                self.toggle_cursor_selection(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // Space: Quick Look — unless a type-ahead name is being typed ("my file")
         if ev.keystroke.key == "space" && !m.shift {
             let typing = !self.typeahead.0.is_empty() && now.duration_since(self.typeahead.1) <= std::time::Duration::from_millis(900);
@@ -4478,7 +4519,7 @@ impl FolderView {
             let vi = (start + k) % n;
             let name = rf_core::entry::fold_case(self.entries[self.visible[vi] as usize].shown());
             if name.starts_with(&needle) {
-                self.select_only(vi);
+                self.point_at(vi);
                 let row = if self.view_mode == ViewMode::Grid { self.grid_line_of(vi) } else { self.list_row(vi) };
                 self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
                 cx.notify();
@@ -4735,7 +4776,8 @@ impl FolderView {
             let name = path.file_name()?.to_string_lossy().into_owned();
             return Some((path, Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0)));
         }
-        let ei = self.cursor_entry()?;
+        let pointed = self.uses_keyboard_marks().then(|| self.cursor.and_then(|vi| self.visible.get(vi)).copied()).flatten();
+        let ei = pointed.or_else(|| self.cursor_entry())?;
         let e = self.entries.get(ei as usize)?;
         Some((self.path_of(ei)?, e.clone()))
     }
@@ -4970,7 +5012,7 @@ impl FolderView {
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let sel: Vec<u32> = match self.cursor.and_then(|c| self.visible.get(c)).copied() {
-            Some(c) if self.selected.len() <= 1 => vec![c],
+            Some(c) if self.uses_keyboard_marks() || self.selected.len() <= 1 => vec![c],
             _ => self.selected.iter().copied().collect(),
         };
         if sel.len() == 1 {
@@ -5762,7 +5804,10 @@ impl FolderView {
                 .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
                 // the focused one of several: an outline laid over the row, not a border of it, which moved the row's content and its
                 // pill a pixel (issue 276)
-                .when(is_cursor && selected && self.selected.len() > 1, |d| {
+                .when(self.shows_marking_cursor(vi, window), |d| {
+                    d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.accent))
+                })
+                .when(is_cursor && selected && self.selected.len() > 1 && !self.shows_marking_cursor(vi, window), |d| {
                     d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
                 })
                 .on_mouse_down(
@@ -7426,16 +7471,9 @@ impl Render for FolderView {
                 this.selected = next;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleSelection, _, cx| {
-                if let Some(ei) = this.cursor.and_then(|c| this.visible.get(c)).copied() {
-                    if !this.selected.remove(&ei) {
-                        this.selected.insert(ei);
-                    }
-                    cx.notify();
-                }
-            }))
+            .on_action(cx.listener(|this, _: &ToggleSelection, _, cx| this.toggle_cursor_selection(cx)))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
-                if QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+                if QUICK_LOOK_OPEN.load(Ordering::Relaxed) && (!this.uses_keyboard_marks() || this.selected.is_empty()) {
                     cx.emit(FolderEvent::QuickLook);
                     return;
                 }
@@ -7531,7 +7569,7 @@ impl Render for FolderView {
                 let bg = this.selected.is_empty();
                 this.show_context_menu(bg, window, cx)
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_typeahead(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_typeahead(ev, window, cx)))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.on_key_up(ev, cx)))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

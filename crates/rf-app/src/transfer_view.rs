@@ -7,7 +7,9 @@
 //! square is 16 KB; the window never allocates the toolkit's window-sized path textures for it),
 //! the chart of the last minute is boxes, the bars are boxes.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -277,26 +279,98 @@ fn open_center(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) {
     ops.update(cx, |o, cx| o.show_center(owner, cx));
 }
 
-/// The three answers the Status Center's dialog gives for everything, and its "choose for each".
-fn answer_buttons(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Vec<AnyElement> {
-    let id = v.id;
-    let ans = |name: &'static str, label: &'static str, r: Resolve, primary: bool| {
-        let ops = ops.clone();
-        text_button((name, id as usize), p, label, primary, move |_, cx| ops.update(cx, |o, cx| o.answer(id, r, cx)))
-    };
-    vec![
-        ans("q-replace", t!("Değiştir"), Resolve::Replace, false),
-        ans("q-skip", t!("Atla"), Resolve::Skip, false),
-        ans("q-both", t!("İkisini de tut"), Resolve::KeepBoth, true),
-        // the full list is the dialog's: opened here, in the window the click is in
-        text_button(("q-each", id as usize), p, t!("Seç…"), false, {
-            let ops = ops.clone();
-            move |window, cx| {
-                let w = window.window_handle();
-                ops.update(cx, |o, cx| o.choose_each(id, w, cx))
+const ANSWERS: [(&str, &str, Option<Resolve>); 4] = [
+    ("q-replace", "Değiştir", Some(Resolve::Replace)),
+    ("q-skip", "Atla", Some(Resolve::Skip)),
+    ("q-both", "İkisini de tut", Some(Resolve::KeepBoth)),
+    ("q-each", "Seç…", None),
+];
+const KEEP_BOTH: usize = 2;
+
+fn answer(ops: &Entity<Ops>, id: u64, choice: usize, window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    ops.update(cx, |ops, cx| match ANSWERS[choice].2 {
+        Some(resolve) => ops.answer(id, resolve, cx),
+        None => ops.choose_each(id, handle, cx),
+    });
+}
+
+/// A question takes keyboard focus once. On completion, focus goes back to
+/// the control that had it, unless the user has already moved focus elsewhere.
+pub(crate) struct QuestionKeyboard {
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    id: Option<u64>,
+    choice: Rc<Cell<usize>>,
+}
+
+impl QuestionKeyboard {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self { focus: cx.focus_handle(), previous: None, id: None, choice: Rc::new(Cell::new(KEEP_BOTH)) }
+    }
+
+    pub(crate) fn sync(&mut self, id: Option<u64>, window: &mut Window, cx: &mut App) {
+        if id == self.id {
+            return;
+        }
+        if id.is_none() {
+            self.id = None;
+            if let Some(previous) = self.previous.take().filter(|_| self.focus.is_focused(window)) {
+                window.focus(&previous, cx);
             }
-        }),
-    ]
+            return;
+        }
+        if !window.is_window_active()
+            || crate::prompt::current(window, cx).is_some()
+            || crate::conflict_dialog::current(window, cx).is_some()
+            || crate::fluent_menu::is_open(cx)
+            || crate::flyout::is_open(cx)
+        {
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            self.previous = window.focused(cx);
+        }
+        self.id = id;
+        self.choice.set(KEEP_BOTH);
+        window.focus(&self.focus, cx);
+    }
+
+    fn controls(&self, d: Stateful<Div>, id: u64, ops: &Entity<Ops>) -> Stateful<Div> {
+        if self.id != Some(id) {
+            return d;
+        }
+        let choice = self.choice.clone();
+        let ops = ops.clone();
+        d.track_focus(&self.focus).on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "left" => choice.set((choice.get() + ANSWERS.len() - 1) % ANSWERS.len()),
+                "right" => choice.set((choice.get() + 1) % ANSWERS.len()),
+                "enter" if !event.is_held => answer(&ops, id, choice.get(), window, cx),
+                "enter" => {}
+                _ => return,
+            }
+            cx.stop_propagation();
+            window.refresh();
+        })
+    }
+
+    fn selected(&self, id: u64, window: &Window) -> Option<usize> {
+        (self.id == Some(id) && self.focus.is_focused(window) && window.is_window_active()).then(|| self.choice.get())
+    }
+}
+
+/// The same answers for mouse and keyboard, in their on-screen order.
+fn answer_buttons(ops: &Entity<Ops>, p: &Palette, id: u64, selected: Option<usize>) -> Vec<AnyElement> {
+    ANSWERS.iter().enumerate().map(|(index, &(name, label, _))| {
+        let ops = ops.clone();
+        text_button((name, id as usize), p, crate::i18n::t(label), index == selected.unwrap_or(KEEP_BOTH), move |window, cx| {
+            answer(&ops, id, index, window, cx);
+        })
+    }).collect()
 }
 
 fn question_text(v: &OpView) -> String {
@@ -323,14 +397,20 @@ pub(crate) fn strip_due(ops: &Entity<Ops>, cx: &App) -> bool {
 
 /// The strip for the newest running operation (or a question, or an unseen failure), `avail`
 /// pixels wide: the middle of the status bar.
-pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Option<AnyElement> {
+pub(crate) fn strip(
+    ops: &Entity<Ops>, p: &Palette, avail: f32, keyboard: &mut QuestionKeyboard, window: &mut Window, cx: &mut App,
+) -> Option<AnyElement> {
     let views = ops.read(cx).views();
     let briefs: Vec<xfer::Brief> = views.iter().map(|v| v.brief).collect();
     let (v, others) = match xfer::strip_pick(&briefs) {
-        Strip::Nothing => return None,
+        Strip::Nothing => {
+            keyboard.sync(None, window, cx);
+            return None;
+        }
         Strip::Failed { index } => (&views[index], 0),
         Strip::Running { index, others } => (&views[index], others),
     };
+    keyboard.sync(v.question.is_some().then_some(v.id), window, cx);
     let fit = xfer::strip_fit(avail, others);
     let id = v.id;
     // (clipped: the room is an estimate of what the rest of the status bar leaves, and a wrong guess must cut the strip, not overlap its neighbours)
@@ -383,7 +463,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
         // the copy stands still until this is answered: an accent-tinted bar, not a status line like the others (issue 95: the
         // question went unseen and the copy "would not begin")
         return Some(
-            frame
+            keyboard.controls(frame, id, ops)
                 .bg(p.accent.opacity(0.14))
                 .border_1()
                 .border_color(p.accent.opacity(0.45))
@@ -393,7 +473,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
                         .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.accent))
                         .child(words(question_text(v), p.text)),
                 )
-                .children(answer_buttons(ops, p, v))
+                .children(answer_buttons(ops, p, v.id, keyboard.selected(v.id, window)))
                 .child(cancel)
                 .into_any_element(),
         );
@@ -468,10 +548,14 @@ const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
 /// (above the status bar). `None` when no card is due.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Option<AnyElement> {
+pub(crate) fn cards(
+    ops: &Entity<Ops>, p: &Palette, bottom: f32, keyboard: &mut QuestionKeyboard, window: &mut Window, cx: &mut App,
+) -> Option<AnyElement> {
     let views = ops.read(cx).views();
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
+    let question = stack.shown.iter().copied().find(|id| views.iter().any(|v| v.id == *id && v.stage == Stage::Asking));
+    keyboard.sync(question, window, cx);
     if stack.shown.is_empty() {
         return None;
     }
@@ -499,7 +583,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     }
     for id in &stack.shown {
         let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
-        let card = card(ops, p, v);
+        let card = card(ops, p, v, keyboard, window);
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
             card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
@@ -510,7 +594,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     Some(col.into_any_element())
 }
 
-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, keyboard: &QuestionKeyboard, window: &Window) -> Stateful<Div> {
     let id = v.id as usize;
     let shell = v_flex()
         .id(("card", id))
@@ -577,10 +661,10 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         Stage::Result(Outcome::Cancelled) => shell
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
             .child(div().text_xs().text_color(p.text_secondary).child(t!("İptal edildi"))),
-        Stage::Asking => shell
+        Stage::Asking => keyboard.controls(shell, v.id, ops)
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleAlert, p.accent, v.title.clone()))).child(cancel))
             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
-            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v))),
+            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v.id, keyboard.selected(v.id, window)))),
         _ => running_card(ops, p, v, shell, cancel),
     }
 }

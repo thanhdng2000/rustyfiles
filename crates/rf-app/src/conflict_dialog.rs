@@ -155,16 +155,17 @@ impl ConflictView {
                 cx.notify();
             }
             "escape" => self.answer(None, window, cx),
+            "enter" if ev.is_held => {}
             "enter" if self.each => {
                 let c = self.choice.clone();
                 self.answer(Some(c), window, cx);
             }
             "enter" => self.pick_big(self.hl, window, cx),
-            "down" if !self.each => {
+            "right" | "down" if !self.each => {
                 self.hl = (self.hl + 1) % BIG.len();
                 cx.notify();
             }
-            "up" if !self.each => {
+            "left" | "up" if !self.each => {
                 self.hl = (self.hl + BIG.len() - 1) % BIG.len();
                 cx.notify();
             }
